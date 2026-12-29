@@ -1,0 +1,1202 @@
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/.env.example b/.env.example
+--- a/.env.example
++++ b/.env.example
+@@ -1,4 +1,6 @@
+ # One file for the web app, the edge functions and the import script.
++# The web app only ever gets SUPABASE_URL and SUPABASE_ANON_KEY (see vite.config.ts). Nothing else in
++# this file is put in the browser.
+ # Copy it to .env and fill in the values from the dashboards.
+ 
+ # Supabase
+@@ -12,6 +14,9 @@
+ # Stripe
+ STRIPE_SECRET_KEY=example-stripe-secret
+ STRIPE_WEBHOOK_SECRET=example-stripe-webhook-secret
++# Price ids of the two monthly prices, from the Stripe dashboard
++STRIPE_PRICE_STARTER=price_example_starter
++STRIPE_PRICE_BUSINESS=price_example_business
+ 
+ # Email, for invites
+ EMAIL_API_URL=https://email.example/send
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/README.md b/README.md
+--- a/README.md
++++ b/README.md
+@@ -18,6 +18,7 @@
+ | Billing, export, removing people, handing over | Yes | No | No | No |
+ 
+ - Share links open one released report without an account. They expire, and a manager can turn them off early.
++- Pausing someone stops their access straight away. Removing someone takes them off the team; their login and the work they did stay.
+ - The AI summary goes at the top of the report the client reads.
+ - Plans: Free (3 people, 5 summaries a month), Starter ($29) and Business ($99). Clients don't count towards the limit.
+ 
+@@ -52,7 +53,11 @@
+ - add a mail server there, or sign-up and password emails will hit the default sending limit
+ - have the web host send every path to `index.html`, otherwise invite and share links give a 404
+ 
+-In Stripe, create one monthly price per plan, put the ids in `src/lib/plans.ts`, and point a webhook at `/functions/v1/stripe-webhook` for `checkout.session.completed`, `customer.subscription.updated` and `customer.subscription.deleted`. Turn on plan changes in the billing portal settings.
++In Stripe, create one monthly price per plan, put the ids in `.env` as `STRIPE_PRICE_STARTER` and `STRIPE_PRICE_BUSINESS`, and point a webhook at `/functions/v1/stripe-webhook` for `checkout.session.completed`, `customer.subscription.updated` and `customer.subscription.deleted`. Put that webhook's signing secret in `STRIPE_WEBHOOK_SECRET`: events without a valid signature are refused, so to test locally use `stripe listen --forward-to`. Turn on plan changes in the billing portal settings, with only these two prices.
++
++## Secrets
++
++The one `.env` holds secrets (service role key, Stripe, email, AI). The web app only gets `SUPABASE_URL` and `SUPABASE_ANON_KEY`, which `vite.config.ts` passes in by name. Don't widen `envPrefix` to share more: anything it matches ends up in the JavaScript every visitor downloads.
+ 
+ ## Moving a new customer over
+ 
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/components/Checklist.tsx b/src/components/Checklist.tsx
+--- a/src/components/Checklist.tsx
++++ b/src/components/Checklist.tsx
+@@ -121,6 +121,7 @@
+                     value={item.label}
+                     onChange={(event) => update(index, { label: event.target.value })}
+                     placeholder="What to check"
++                    maxLength={300}
+                     className="min-w-48 flex-1"
+                   />
+                   <Input
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/components/SiteDocuments.tsx b/src/components/SiteDocuments.tsx
+--- a/src/components/SiteDocuments.tsx
++++ b/src/components/SiteDocuments.tsx
+@@ -45,6 +45,23 @@
+     }
+   }
+ 
++  async function openDocument(path: string) {
++    // Open the tab straight away (browsers block one opened after waiting), then send it to the file
++    const tab = window.open("", "_blank");
++    try {
++      const url = await documentUrl(path);
++      if (tab) {
++        tab.opener = null;
++        tab.location.replace(url);
++      } else {
++        window.location.assign(url);
++      }
++    } catch (error) {
++      tab?.close();
++      toast.error(errorMessage(error));
++    }
++  }
++
+   async function remove(document: { id: string; storage_path: string }) {
+     if (!window.confirm("Delete this document?")) return;
+     try {
+@@ -71,14 +88,13 @@
+         {documents.map((document) => (
+           <li key={document.id} className="flex items-center gap-3">
+             <FileText className="size-4 shrink-0 text-stone-400" />
+-            <a
+-              href={documentUrl(document.storage_path)}
+-              target="_blank"
+-              rel="noopener noreferrer"
+-              className="flex-1 truncate hover:underline"
++            <button
++              type="button"
++              onClick={() => openDocument(document.storage_path)}
++              className="flex-1 truncate text-left hover:underline"
+             >
+               {document.name}
+-            </a>
++            </button>
+             <span className="text-xs text-stone-500">{formatDate(document.created_at)}</span>
+             {isManager && (
+               <button type="button" aria-label="Delete document" onClick={() => remove(document)} className="text-stone-400 hover:text-red-700">
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/integrations/supabase/types.ts b/src/integrations/supabase/types.ts
+--- a/src/integrations/supabase/types.ts
++++ b/src/integrations/supabase/types.ts
+@@ -42,7 +42,7 @@
+       }
+       comments: {
+         Row: {
+-          author_id: string
++          author_id: string | null
+           body: string
+           created_at: string
+           id: string
+@@ -50,7 +50,7 @@
+           is_internal: boolean
+         }
+         Insert: {
+-          author_id?: string
++          author_id?: string | null
+           body: string
+           created_at?: string
+           id?: string
+@@ -58,7 +58,7 @@
+           is_internal?: boolean
+         }
+         Update: {
+-          author_id?: string
++          author_id?: string | null
+           body?: string
+           created_at?: string
+           id?: string
+@@ -124,7 +124,7 @@
+         Row: {
+           assigned_to: string | null
+           created_at: string
+-          created_by: string
++          created_by: string | null
+           id: string
+           inspected_on: string
+           notes: string | null
+@@ -141,7 +141,7 @@
+         Insert: {
+           assigned_to?: string | null
+           created_at?: string
+-          created_by?: string
++          created_by?: string | null
+           id?: string
+           inspected_on?: string
+           notes?: string | null
+@@ -158,7 +158,7 @@
+         Update: {
+           assigned_to?: string | null
+           created_at?: string
+-          created_by?: string
++          created_by?: string | null
+           id?: string
+           inspected_on?: string
+           notes?: string | null
+@@ -278,7 +278,7 @@
+           id: string
+           inspection_id: string
+           storage_path: string
+-          uploaded_by: string
++          uploaded_by: string | null
+         }
+         Insert: {
+           caption?: string | null
+@@ -286,7 +286,7 @@
+           id?: string
+           inspection_id: string
+           storage_path: string
+-          uploaded_by?: string
++          uploaded_by?: string | null
+         }
+         Update: {
+           caption?: string | null
+@@ -294,7 +294,7 @@
+           id?: string
+           inspection_id?: string
+           storage_path?: string
+-          uploaded_by?: string
++          uploaded_by?: string | null
+         }
+         Relationships: [
+           {
+@@ -722,6 +722,7 @@
+       can_view_inspection: { Args: { p_inspection_id: string }; Returns: boolean }
+       cancel_invite: { Args: { p_invite_id: string }; Returns: undefined }
+       create_workspace: { Args: { p_name: string }; Returns: string }
++      can_view_photo: { Args: { p_path: string }; Returns: boolean }
+       get_team: {
+         Args: { p_workspace_id: string }
+         Returns: {
+@@ -733,6 +734,7 @@
+           user_id: string
+         }[]
+       }
++      has_membership: { Args: { p_workspace_id: string }; Returns: boolean }
+       has_role: {
+         Args: {
+           p_roles: string[]
+@@ -752,6 +754,20 @@
+       is_member: { Args: { p_workspace_id: string }; Returns: boolean }
+       is_site_client: { Args: { p_site_id: string }; Returns: boolean }
+       is_staff: { Args: { p_workspace_id: string }; Returns: boolean }
++      remove_member: {
++        Args: {
++          p_user_id: string
++          p_workspace_id: string
++        }
++        Returns: undefined
++      }
++      save_checklist: {
++        Args: {
++          p_inspection_id: string
++          p_items: Json
++        }
++        Returns: undefined
++      }
+       search_inspections: {
+         Args: {
+           p_descending?: boolean
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/lib/checklist.ts b/src/lib/checklist.ts
+--- a/src/lib/checklist.ts
++++ b/src/lib/checklist.ts
+@@ -18,18 +18,13 @@
+   "Waste is stored and removed properly",
+ ].map((label) => ({ label, result: null, note: "" }));
+ 
+-// Replace the saved list with what's on screen
++// Replace the saved list with what's on screen. The database does it in one step, so if the save
++// fails the old list is still there.
+ export async function saveChecklist(inspectionId: string, items: ChecklistItem[]) {
+-  await supabase.from("inspection_items").delete().eq("inspection_id", inspectionId);
+-
+   const rows = items
+     .filter((item) => item.label.trim())
+-    .map((item, position) => ({
+-      inspection_id: inspectionId,
+-      position,
+-      label: item.label.trim(),
+-      result: item.result,
+-      note: item.note.trim() || null,
+-    }));
+-  if (rows.length > 0) await supabase.from("inspection_items").insert(rows);
++    .map((item) => ({ label: item.label.trim(), result: item.result, note: item.note.trim() || null }));
++
++  const { error } = await supabase.rpc("save_checklist", { p_inspection_id: inspectionId, p_items: rows });
++  if (error) throw error;
+ }
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/lib/documents.ts b/src/lib/documents.ts
+--- a/src/lib/documents.ts
++++ b/src/lib/documents.ts
+@@ -17,8 +17,11 @@
+   if (rowError) throw rowError;
+ }
+ 
+-export function documentUrl(path: string) {
+-  return supabase.storage.from(BUCKET).getPublicUrl(path).data.publicUrl;
++// The bucket is private. A link works for a minute, long enough to open or download the file.
++export async function documentUrl(path: string) {
++  const { data, error } = await supabase.storage.from(BUCKET).createSignedUrl(path, 60);
++  if (error) throw error;
++  return data.signedUrl;
+ }
+ 
+ export async function removeDocument(document: { id: string; storage_path: string }) {
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/lib/env.ts b/src/lib/env.ts
+--- a/src/lib/env.ts
++++ b/src/lib/env.ts
+@@ -1,6 +1,12 @@
++// The only settings the web app gets (see vite.config.ts). Never add a secret here.
++const settings = {
++  SUPABASE_URL: __SUPABASE_URL__,
++  SUPABASE_ANON_KEY: __SUPABASE_ANON_KEY__,
++};
++
+ // Fail early with a clear message if a setting is missing
+-export function env(name: string): string {
+-  const value = import.meta.env[name];
++export function env(name: keyof typeof settings): string {
++  const value = settings[name];
+   if (!value) throw new Error(`Missing ${name}. Copy .env.example to .env and fill it in.`);
+   return value;
+ }
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/lib/markdown.ts b/src/lib/markdown.ts
+--- a/src/lib/markdown.ts
++++ b/src/lib/markdown.ts
+@@ -1,6 +1,10 @@
++const entities: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" };
++
+ // Minimal markdown: paragraphs, bullet lists and **bold**
++// The text is escaped first, so nothing typed (or written by the AI) can turn into real HTML.
+ export function markdownToHtml(text: string) {
+   return text
++    .replace(/[&<>"']/g, (character) => entities[character])
+     .trim()
+     .split(/\n{2,}/)
+     .map((block) => {
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/lib/photos.ts b/src/lib/photos.ts
+--- a/src/lib/photos.ts
++++ b/src/lib/photos.ts
+@@ -7,18 +7,21 @@
+ 
+ // TODO: shrink photos before uploading
+ export async function uploadPhoto(inspection: { id: string; workspace_id: string }, file: File) {
+-  const path = `${inspection.workspace_id}/${inspection.id}/${cleanName(file.name)}`;
++  // Every upload gets its own key. Phones name every camera photo the same ("image.jpg"), and with
++  // the bare name each new photo replaced the one before.
++  const path = `${inspection.workspace_id}/${inspection.id}/${crypto.randomUUID()}-${cleanName(file.name)}`;
+ 
+-  // upsert so a retry on bad signal doesn't fail with "already exists"
+-  const { error } = await supabase.storage
+-    .from(BUCKET)
+-    .upload(path, file, { contentType: file.type, upsert: true });
++  const { error } = await supabase.storage.from(BUCKET).upload(path, file, { contentType: file.type });
+   if (error) throw error;
+ 
+   const { error: rowError } = await supabase
+     .from("photos")
+     .insert({ inspection_id: inspection.id, storage_path: path });
+-  if (rowError) throw rowError;
++  if (rowError) {
++    // Don't leave a file nobody can see
++    await supabase.storage.from(BUCKET).remove([path]);
++    throw rowError;
++  }
+ }
+ 
+ export async function listPhotos(inspectionId: string) {
+@@ -38,8 +41,15 @@
+ }
+ 
+ export async function removePhoto(photo: { id: string; storage_path: string }) {
+-  const { error } = await supabase.storage.from(BUCKET).remove([photo.storage_path]);
+-  if (error) throw error;
++  // Row first: if an older photo shares its file with another row, keep the file until the last one goes
+   const { error: rowError } = await supabase.from("photos").delete().eq("id", photo.id);
+   if (rowError) throw rowError;
++  const { count, error: countError } = await supabase
++    .from("photos")
++    .select("id", { count: "exact", head: true })
++    .eq("storage_path", photo.storage_path);
++  if (countError) throw countError;
++  if (count) return;
++  const { error } = await supabase.storage.from(BUCKET).remove([photo.storage_path]);
++  if (error) throw error;
+ }
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/lib/plans.ts b/src/lib/plans.ts
+--- a/src/lib/plans.ts
++++ b/src/lib/plans.ts
+@@ -1,20 +1,18 @@
+ export type PaidPlan = "starter" | "business";
+ 
+-// Price ids from the Stripe dashboard
++// The Stripe price ids are set on the server (STRIPE_PRICE_STARTER and STRIPE_PRICE_BUSINESS in .env)
+ // TODO: yearly prices
+-export const plans: { id: PaidPlan; name: string; price: string; priceId: string; includes: string }[] = [
++export const plans: { id: PaidPlan; name: string; price: string; includes: string }[] = [
+   {
+     id: "starter",
+     name: "Starter",
+     price: "$29 a month",
+-    priceId: "price_example_starter",
+     includes: "10 people on the team, 100 AI summaries a month",
+   },
+   {
+     id: "business",
+     name: "Business",
+     price: "$99 a month",
+-    priceId: "price_example_business",
+     includes: "50 people on the team, 1,000 AI summaries a month",
+   },
+ ];
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/pages/Admin.tsx b/src/pages/Admin.tsx
+--- a/src/pages/Admin.tsx
++++ b/src/pages/Admin.tsx
+@@ -11,7 +11,7 @@
+ import { PageSpinner } from "@/components/ui/spinner";
+ import { useUser } from "@/hooks/useAuth";
+ import { useWorkspace, type Role } from "@/hooks/useWorkspace";
+-import { supabase, supabaseUrl } from "@/integrations/supabase/client";
++import { supabase } from "@/integrations/supabase/client";
+ import { errorMessage, formatDate, roleNames } from "@/lib/format";
+ import { callFunction } from "@/lib/functions";
+ import { planNames, plans, type PaidPlan } from "@/lib/plans";
+@@ -97,7 +97,7 @@
+     }
+   }
+ 
+-  const choose = (id: PaidPlan, priceId: string) => open("create-checkout", { plan: id, price_id: priceId });
++  const choose = (id: PaidPlan) => open("create-checkout", { plan: id });
+ 
+   if (subscription === undefined) {
+     return <Card title="Plan">{isPending ? <PageSpinner /> : <LoadError onRetry={refetch} />}</Card>;
+@@ -121,7 +121,7 @@
+                 </span>
+                 <span className="block text-stone-500">{option.includes}</span>
+               </span>
+-              <Button size="sm" disabled={busy || justPaid} onClick={() => choose(option.id, option.priceId)}>
++              <Button size="sm" disabled={busy || justPaid} onClick={() => choose(option.id)}>
+                 Choose
+               </Button>
+             </li>
+@@ -218,6 +218,27 @@
+   const { workspace, role } = useWorkspace();
+   const [params, setParams] = useSearchParams();
+   const paid = params.get("billing") === "done";
++  const [exporting, setExporting] = useState(false);
++
++  // The export needs the owner's login, so it's fetched here and then saved as a file
++  async function download() {
++    setExporting(true);
++    try {
++      const data = await callFunction("export-workspace", { workspace_id: workspace.id });
++      const url = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: "application/json" }));
++      const link = document.createElement("a");
++      link.href = url;
++      link.download = "inspections-export.json";
++      document.body.append(link);
++      link.click();
++      link.remove();
++      setTimeout(() => URL.revokeObjectURL(url), 60_000);
++    } catch (error) {
++      toast.error(errorMessage(error));
++    } finally {
++      setExporting(false);
++    }
++  }
+ 
+   useEffect(() => {
+     if (!paid) return;
+@@ -239,11 +260,8 @@
+           <p className="mb-4 text-sm text-stone-600">
+             Download every site, contact, inspection, checklist and comment as one file.
+           </p>
+-          <Button
+-            variant="outline"
+-            onClick={() => window.open(`${supabaseUrl}/functions/v1/export-workspace?workspace_id=${workspace.id}`)}
+-          >
+-            <Download className="size-4" /> Download everything
++          <Button variant="outline" disabled={exporting} onClick={download}>
++            <Download className="size-4" /> {exporting ? "Preparing..." : "Download everything"}
+           </Button>
+         </Card>
+       </div>
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/pages/SharedInspection.tsx b/src/pages/SharedInspection.tsx
+--- a/src/pages/SharedInspection.tsx
++++ b/src/pages/SharedInspection.tsx
+@@ -27,18 +27,8 @@
+   const { data: report, error, isPending } = useQuery({
+     queryKey: ["shared", token],
+     retry: false,
+-    queryFn: async () => {
+-      const { data: link } = await supabase
+-        .from("share_links")
+-        .select("expires_at, revoked_at")
+-        .eq("token", token)
+-        .maybeSingle();
+-      if (!link) throw new Error("This link doesn't exist. Check that you copied all of it.");
+-      if (link.revoked_at) throw new Error("This link has been turned off. Ask the company for a new one.");
+-      if (new Date(link.expires_at) < new Date()) throw new Error("This link has expired. Ask the company for a new one.");
+-
+-      return callFunction<SharedReport>("shared-inspection", { token });
+-    },
++    // The function checks the link (missing, turned off or expired) and says which it is
++    queryFn: () => callFunction<SharedReport>("shared-inspection", { token }),
+   });
+ 
+   if (isPending) return <PageSpinner />;
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/src/vite-env.d.ts b/src/vite-env.d.ts
+--- a/src/vite-env.d.ts
++++ b/src/vite-env.d.ts
+@@ -1 +1,5 @@
+ /// <reference types="vite/client" />
++
++// Set in vite.config.ts from the shared .env
++declare const __SUPABASE_URL__: string;
++declare const __SUPABASE_ANON_KEY__: string;
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/supabase/config.toml b/supabase/config.toml
+--- a/supabase/config.toml
++++ b/supabase/config.toml
+@@ -58,4 +58,4 @@
+ verify_jwt = false
+ 
+ [functions.export-workspace]
+-verify_jwt = false
++verify_jwt = true
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/supabase/functions/_shared/plans.ts b/supabase/functions/_shared/plans.ts
+--- a/supabase/functions/_shared/plans.ts
++++ b/supabase/functions/_shared/plans.ts
+@@ -7,6 +7,23 @@
+   business: { staff: 50, summaries: 1000 },
+ };
+ 
++export type PaidPlan = "starter" | "business";
++
++// Stripe price ids live in the function secrets, so the browser can't pick the price
++const PRICES: Record<PaidPlan, string | undefined> = {
++  starter: Deno.env.get("STRIPE_PRICE_STARTER"),
++  business: Deno.env.get("STRIPE_PRICE_BUSINESS"),
++};
++
++export function priceForPlan(plan: string): string | undefined {
++  return plan === "starter" || plan === "business" ? PRICES[plan] : undefined;
++}
++
++export function planForPrice(priceId: string | undefined): PaidPlan | undefined {
++  if (!priceId) return undefined;
++  return (Object.keys(PRICES) as PaidPlan[]).find((plan) => PRICES[plan] === priceId);
++}
++
+ export async function getPlan(db: SupabaseClient, workspaceId: string) {
+   const { data } = await db
+     .from("subscriptions")
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/supabase/functions/create-checkout/index.ts b/supabase/functions/create-checkout/index.ts
+--- a/supabase/functions/create-checkout/index.ts
++++ b/supabase/functions/create-checkout/index.ts
+@@ -1,13 +1,18 @@
+ import { appUrl, HttpError, json, serve } from "../_shared/http.ts";
+ import { adminClient, getCaller, requireRole } from "../_shared/supabase.ts";
++import { priceForPlan } from "../_shared/plans.ts";
+ import { stripe } from "../_shared/stripe.ts";
+ 
+ serve(async (req) => {
+   const caller = await getCaller(req);
+-  const { workspace_id, plan, price_id } = await req.json();
++  const { workspace_id, plan } = await req.json();
+ 
+   await requireRole(caller, workspace_id, ["owner"]);
+-  if (!["starter", "business"].includes(plan) || !price_id) throw new HttpError(400, "Pick a plan");
++  if (!["starter", "business"].includes(plan)) throw new HttpError(400, "Pick a plan");
++
++  // The price always comes from the plan, never from the request
++  const price = priceForPlan(plan);
++  if (!price) throw new Error(`No Stripe price is set for the ${plan} plan (STRIPE_PRICE_${String(plan).toUpperCase()})`);
+ 
+   // Get or create the Stripe customer
+   const db = adminClient();
+@@ -32,10 +37,10 @@
+ 
+   const session = await stripe.checkout.sessions.create({
+     mode: "subscription",
+-    line_items: [{ price: price_id, quantity: 1 }],
++    line_items: [{ price, quantity: 1 }],
+     customer,
+     client_reference_id: workspace_id,
+-    subscription_data: { metadata: { workspace_id, plan } },
++    subscription_data: { metadata: { workspace_id } },
+     success_url: `${appUrl}/admin?billing=done`,
+     cancel_url: `${appUrl}/admin`,
+   });
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/supabase/functions/export-workspace/index.ts b/supabase/functions/export-workspace/index.ts
+--- a/supabase/functions/export-workspace/index.ts
++++ b/supabase/functions/export-workspace/index.ts
+@@ -1,13 +1,16 @@
+ import { corsHeaders, HttpError, serve } from "../_shared/http.ts";
+-import { adminClient } from "../_shared/supabase.ts";
++import { adminClient, getCaller, requireRole } from "../_shared/supabase.ts";
+ 
+ const PAGE = 500;
+ 
+-// Full export as JSON. The admin page links straight to this so the browser downloads it.
++// Full export as JSON, for the owner only. The admin page fetches it and saves it as a file.
+ // TODO: CSV option
+ serve(async (req) => {
+-  const workspaceId = new URL(req.url).searchParams.get("workspace_id");
+-  if (!workspaceId) throw new HttpError(400, "Missing workspace");
++  const caller = await getCaller(req);
++  const body = req.method === "POST" ? await req.json().catch(() => ({})) : {};
++  const workspaceId = body.workspace_id ?? new URL(req.url).searchParams.get("workspace_id");
++  if (typeof workspaceId !== "string" || !workspaceId) throw new HttpError(400, "Missing workspace");
++  await requireRole(caller, workspaceId, ["owner"]);
+ 
+   const db = adminClient();
+   const { data: workspace } = await db
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/supabase/functions/remove-member/index.ts b/supabase/functions/remove-member/index.ts
+--- a/supabase/functions/remove-member/index.ts
++++ b/supabase/functions/remove-member/index.ts
+@@ -1,5 +1,5 @@
+ import { HttpError, json, serve } from "../_shared/http.ts";
+-import { adminClient, getCaller, requireRole } from "../_shared/supabase.ts";
++import { getCaller, requireRole } from "../_shared/supabase.ts";
+ 
+ serve(async (req) => {
+   const caller = await getCaller(req);
+@@ -9,16 +9,11 @@
+   if (!user_id) throw new HttpError(400, "Pick someone to remove");
+   if (user_id === caller.user.id) throw new HttpError(400, "You can't remove yourself");
+ 
+-  // Remove from the team, then delete the login
+-  const db = adminClient();
+-  await db
+-    .from("workspace_members")
+-    .delete()
+-    .eq("workspace_id", workspace_id)
+-    .eq("user_id", user_id)
+-    .throwOnError();
+-
+-  const { error } = await db.auth.admin.deleteUser(user_id);
++  // Takes them off this team only. Their login stays: they may belong to other companies, and deleting
++  // it would also delete the work they did here.
++  const { error } = await caller.db.rpc("remove_member", { p_workspace_id: workspace_id, p_user_id: user_id });
++  // P0001: a message raised by remove_member itself
++  if (error?.code === "P0001") throw new HttpError(400, error.message);
+   if (error) throw error;
+ 
+   return json({ ok: true });
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/supabase/functions/shared-inspection/index.ts b/supabase/functions/shared-inspection/index.ts
+--- a/supabase/functions/shared-inspection/index.ts
++++ b/supabase/functions/shared-inspection/index.ts
+@@ -3,20 +3,25 @@
+ 
+ const ONE_HOUR = 60 * 60;
+ const GONE = "This link doesn't work any more. Ask the company for a new one.";
++const MISSING = "This link doesn't exist. Check that you copied all of it.";
++const TURNED_OFF = "This link has been turned off. Ask the company for a new one.";
++const EXPIRED = "This link has expired. Ask the company for a new one.";
+ 
+ // Public endpoint for share links (no session, the token is the key)
+ serve(async (req) => {
+   const { token } = await req.json();
+-  if (typeof token !== "string" || token.length < 40) throw new HttpError(404, GONE);
++  if (typeof token !== "string" || token.length < 40) throw new HttpError(404, MISSING);
+ 
+   const db = adminClient();
+   const { data: link } = await db
+     .from("share_links")
+-    .select("inspection_id, expires_at")
++    .select("inspection_id, expires_at, revoked_at")
+     .eq("token", token)
+     .maybeSingle()
+     .throwOnError();
+-  if (!link || new Date(link.expires_at) < new Date()) throw new HttpError(404, GONE);
++  if (!link) throw new HttpError(404, MISSING);
++  if (link.revoked_at) throw new HttpError(404, TURNED_OFF);
++  if (new Date(link.expires_at) < new Date()) throw new HttpError(404, EXPIRED);
+ 
+   const { data: inspection } = await db
+     .from("inspections")
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/supabase/functions/stripe-webhook/index.ts b/supabase/functions/stripe-webhook/index.ts
+--- a/supabase/functions/stripe-webhook/index.ts
++++ b/supabase/functions/stripe-webhook/index.ts
+@@ -1,18 +1,30 @@
+ import { HttpError, json, serve } from "../_shared/http.ts";
+ import { adminClient } from "../_shared/supabase.ts";
++import { planForPrice } from "../_shared/plans.ts";
+ import { stripe, type Stripe } from "../_shared/stripe.ts";
+ 
+ const db = adminClient();
+ 
++// Statuses that keep a paid plan (same list as apply_subscription)
++const ACTIVE = ["active", "trialing", "past_due"];
++
+ async function saveSubscription(subscription: Stripe.Subscription, event: Stripe.Event) {
+-  const { workspace_id, plan } = subscription.metadata;
+-  if (!workspace_id || !plan) return;
++  const { workspace_id } = subscription.metadata;
++  if (!workspace_id) return;
++
++  // The plan is whatever price they pay for now, so changes made in the billing portal count
++  const item = subscription.items.data[0];
++  const plan = planForPrice(item?.price?.id);
++  if (!plan && ACTIVE.includes(subscription.status)) {
++    // Fail so Stripe tries again, rather than leave a paying customer on Free
++    throw new Error(`Subscription ${subscription.id} has a price that matches no plan: ${item?.price?.id}`);
++  }
+ 
+-  const periodEnd = subscription.items.data[0]?.current_period_end;
++  const periodEnd = item?.current_period_end;
+   await db
+     .rpc("apply_subscription", {
+       p_workspace_id: workspace_id,
+-      p_plan: plan,
++      p_plan: plan ?? "free",
+       p_status: subscription.status,
+       p_customer_id: String(subscription.customer),
+       p_subscription_id: subscription.id,
+@@ -27,22 +39,20 @@
+   const signature = req.headers.get("stripe-signature");
+   const secret = Deno.env.get("STRIPE_WEBHOOK_SECRET");
+ 
++  // Every event has to be signed by Stripe. For local testing use `stripe listen`, which signs too.
++  if (!secret) throw new Error("STRIPE_WEBHOOK_SECRET is not set");
++  if (!signature) throw new HttpError(400, "Missing signature");
++
+   let event: Stripe.Event;
+-  if (signature && secret) {
+-    try {
+-      event = await stripe.webhooks.constructEventAsync(body, signature, secret);
+-    } catch {
+-      throw new HttpError(400, "Bad signature");
+-    }
+-  } else {
+-    // No signature when testing locally
+-    event = JSON.parse(body);
++  try {
++    event = await stripe.webhooks.constructEventAsync(body, signature, secret);
++  } catch {
++    throw new HttpError(400, "Bad signature");
+   }
+ 
+   // Skip events we've already processed
+-  const { error: seen } = await db.from("stripe_events").insert({ id: event.id, type: event.type });
+-  if (seen?.code === "23505") return json({ received: true });
+-  if (seen) throw seen;
++  const { data: seen } = await db.from("stripe_events").select("id").eq("id", event.id).maybeSingle().throwOnError();
++  if (seen) return json({ received: true });
+ 
+   switch (event.type) {
+     case "checkout.session.completed": {
+@@ -58,5 +68,9 @@
+       break;
+   }
+ 
++  // Only record the event once it has been applied. If something above failed, Stripe sends it again.
++  const { error } = await db.from("stripe_events").insert({ id: event.id, type: event.type });
++  if (error && error.code !== "23505") throw error;
++
+   return json({ received: true });
+ });
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/supabase/functions/summarize-inspection/index.ts b/supabase/functions/summarize-inspection/index.ts
+--- a/supabase/functions/summarize-inspection/index.ts
++++ b/supabase/functions/summarize-inspection/index.ts
+@@ -63,8 +63,9 @@
+       .eq("inspection_id", inspection_id).order("position").limit(200).throwOnError(),
+     db.from("photos").select("caption")
+       .eq("inspection_id", inspection_id).not("caption", "is", null).limit(100).throwOnError(),
++    // Only comments the client can already see. Team-only comments must not leak into their summary.
+     db.from("comments").select("body")
+-      .eq("inspection_id", inspection_id).order("created_at").limit(100).throwOnError(),
++      .eq("inspection_id", inspection_id).eq("is_internal", false).order("created_at").limit(100).throwOnError(),
+   ]);
+ 
+   const site = inspection.sites as unknown as { name: string };
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/supabase/migrations/20261229100000_security_fixes.sql b/supabase/migrations/20261229100000_security_fixes.sql
+--- a/supabase/migrations/20261229100000_security_fixes.sql
++++ b/supabase/migrations/20261229100000_security_fixes.sql
+@@ -0,0 +1,426 @@
++-- Security and data-safety fixes before launch. Nothing here changes what the README says each role can do,
++-- it makes the database enforce it.
++
++------------------------------------------------------------------------------------------------------------
++-- Paused members: "Pause access" now really stops access, not just in the browser
++------------------------------------------------------------------------------------------------------------
++
++create or replace function public.is_member(p_workspace_id uuid)
++returns boolean
++language sql
++stable
++security definer
++set search_path = public
++as $$
++  select exists (
++    select 1 from public.workspace_members
++    where workspace_id = p_workspace_id and user_id = auth.uid() and deactivated_at is null
++  );
++$$;
++
++create or replace function public.has_role(p_workspace_id uuid, p_roles text[])
++returns boolean
++language sql
++stable
++security definer
++set search_path = public
++as $$
++  select exists (
++    select 1 from public.workspace_members
++    where workspace_id = p_workspace_id
++      and user_id = auth.uid()
++      and role = any (p_roles)
++      and deactivated_at is null
++  );
++$$;
++
++create or replace function public.is_site_client(p_site_id uuid)
++returns boolean
++language sql
++stable
++security definer
++set search_path = public
++as $$
++  select exists (
++    select 1
++    from public.site_clients sc
++    join public.sites s on s.id = sc.site_id
++    join public.workspace_members m on m.workspace_id = s.workspace_id and m.user_id = sc.user_id
++    where sc.site_id = p_site_id
++      and sc.user_id = auth.uid()
++      and m.role = 'client'
++      and m.deactivated_at is null
++  );
++$$;
++
++create or replace function public.shares_workspace(p_user_id uuid)
++returns boolean
++language sql
++stable
++security definer
++set search_path = public
++as $$
++  select exists (
++    select 1
++    from public.workspace_members me
++    join public.workspace_members them on them.workspace_id = me.workspace_id
++    where me.user_id = auth.uid()
++      and me.deactivated_at is null
++      and them.user_id = p_user_id
++      and (me.role <> 'client' or them.role <> 'client')
++  );
++$$;
++
++-- A paused person can still see which company paused them (the "Your access is paused" screen shows the name)
++create or replace function public.has_membership(p_workspace_id uuid)
++returns boolean
++language sql
++stable
++security definer
++set search_path = public
++as $$
++  select exists (
++    select 1 from public.workspace_members
++    where workspace_id = p_workspace_id and user_id = auth.uid()
++  );
++$$;
++
++create policy "People can view workspaces they belong to" on public.workspaces
++  for select to authenticated using (public.has_membership(id));
++
++------------------------------------------------------------------------------------------------------------
++-- Team: who can change whom
++------------------------------------------------------------------------------------------------------------
++
++-- Only role and paused can be changed from the app, and only on someone in a workspace you manage
++drop policy if exists "Managers can update members" on public.workspace_members;
++create policy "Managers can update members" on public.workspace_members
++  for update to authenticated
++  using (public.has_role(workspace_id, array['owner', 'manager']))
++  with check (public.has_role(workspace_id, array['owner', 'manager']));
++
++revoke update on public.workspace_members from anon, authenticated;
++grant update (role, deactivated_at) on public.workspace_members to authenticated;
++
++-- The owner can change everyone else, managers can pause workers and clients. Nobody can change themselves,
++-- and the owner only changes through transfer_ownership.
++create or replace function public.guard_member_change()
++returns trigger
++language plpgsql
++set search_path = public
++as $$
++begin
++  -- Only changes made directly from the app are checked. accept_invite, transfer_ownership and the
++  -- service role run as another database user.
++  if current_user not in ('authenticated', 'anon') then
++    return new;
++  end if;
++
++  if old.user_id = auth.uid() then
++    raise exception 'You can''t change your own access';
++  end if;
++
++  if old.role = 'owner' or new.role = 'owner' then
++    raise exception 'The owner can only be changed by handing over the workspace';
++  end if;
++
++  if new.role is distinct from old.role then
++    if not public.has_role(old.workspace_id, array['owner']) then
++      raise exception 'Only the owner can change roles';
++    end if;
++    if old.role not in ('manager', 'worker') or new.role not in ('manager', 'worker') then
++      raise exception 'Clients join the team through an invite';
++    end if;
++  end if;
++
++  if old.role not in ('worker', 'client') and not public.has_role(old.workspace_id, array['owner']) then
++    raise exception 'Only the owner can change a manager';
++  end if;
++
++  return new;
++end;
++$$;
++
++create trigger workspace_members_guard_change
++  before update on public.workspace_members
++  for each row execute function public.guard_member_change();
++
++-- Team list: staff only
++create or replace function public.get_team(p_workspace_id uuid)
++returns table (
++  user_id uuid,
++  full_name text,
++  email text,
++  role text,
++  deactivated_at timestamptz,
++  last_sign_in_at timestamptz
++)
++language sql
++stable
++security definer
++set search_path = public
++as $$
++  select m.user_id, p.full_name, u.email::text, m.role, m.deactivated_at, u.last_sign_in_at
++  from public.workspace_members m
++  join public.profiles p on p.id = m.user_id
++  join auth.users u on u.id = m.user_id
++  where m.workspace_id = p_workspace_id
++    and public.is_staff(p_workspace_id)
++  order by m.created_at;
++$$;
++
++-- Handing over: the caller has to be the owner (the old check passed for people who weren't on the team at all)
++create or replace function public.transfer_ownership(p_workspace_id uuid, p_new_owner_id uuid)
++returns void
++language plpgsql
++security definer
++set search_path = public
++as $$
++begin
++  if auth.uid() is null or not public.has_role(p_workspace_id, array['owner']) then
++    raise exception 'Only the owner can hand over the workspace';
++  end if;
++
++  if p_new_owner_id = auth.uid() then
++    raise exception 'You already own this workspace';
++  end if;
++
++  update public.workspace_members set role = 'owner'
++  where workspace_id = p_workspace_id
++    and user_id = p_new_owner_id
++    and role in ('manager', 'worker')
++    and deactivated_at is null;
++
++  if not found then
++    raise exception 'Pick a manager or worker who is on the team';
++  end if;
++
++  update public.workspace_members set role = 'manager'
++  where workspace_id = p_workspace_id and role = 'owner' and user_id <> p_new_owner_id;
++end;
++$$;
++
++-- Removing someone takes them off this team only. Their login, and their work, stay.
++create or replace function public.remove_member(p_workspace_id uuid, p_user_id uuid)
++returns void
++language plpgsql
++security definer
++set search_path = public
++as $$
++begin
++  if auth.uid() is null or not public.has_role(p_workspace_id, array['owner']) then
++    raise exception 'Only the owner can remove people';
++  end if;
++
++  if p_user_id = auth.uid() then
++    raise exception 'You can''t remove yourself';
++  end if;
++
++  delete from public.site_clients sc
++  using public.sites s
++  where s.id = sc.site_id and s.workspace_id = p_workspace_id and sc.user_id = p_user_id;
++
++  delete from public.workspace_members
++  where workspace_id = p_workspace_id and user_id = p_user_id and role <> 'owner';
++
++  if not found then
++    raise exception 'That person is not on the team';
++  end if;
++end;
++$$;
++
++-- If a login is ever deleted, keep the inspections, photos and comments that person made
++alter table public.inspections alter column created_by drop not null;
++alter table public.inspections
++  drop constraint inspections_created_by_fkey,
++  add constraint inspections_created_by_fkey
++    foreign key (created_by) references public.profiles (id) on delete set null;
++
++alter table public.photos alter column uploaded_by drop not null;
++alter table public.photos
++  drop constraint photos_uploaded_by_fkey,
++  add constraint photos_uploaded_by_fkey
++    foreign key (uploaded_by) references public.profiles (id) on delete set null;
++
++alter table public.comments alter column author_id drop not null;
++alter table public.comments
++  drop constraint comments_author_id_fkey,
++  add constraint comments_author_id_fkey
++    foreign key (author_id) references public.profiles (id) on delete set null;
++
++------------------------------------------------------------------------------------------------------------
++-- Inspections: clients only see released ones, and only a manager can release
++------------------------------------------------------------------------------------------------------------
++
++-- The client access migration tried to drop this under the wrong name, so clients could still read every
++-- inspection in the workspace
++drop policy if exists "Members can view inspections" on public.inspections;
++
++-- released_at and released_by are set here and nowhere else. The old trigger only ran when status was
++-- updated, so released_at could be written directly, or set on a new inspection.
++create or replace function public.check_release()
++returns trigger
++language plpgsql
++security definer
++set search_path = public
++as $$
++declare
++  v_was_released boolean := tg_op = 'UPDATE' and old.status = 'released';
++begin
++  if new.status = 'released' and not v_was_released then
++    -- auth.uid() is null for the service role
++    if auth.uid() is not null and not public.has_role(new.workspace_id, array['owner', 'manager']) then
++      raise exception 'Only a manager can release an inspection';
++    end if;
++    new.released_at := now();
++    new.released_by := auth.uid();
++  elsif new.status <> 'released' then
++    new.released_at := null;
++    new.released_by := null;
++  else
++    -- Still released: keep the stamp (released_by may be cleared when that person's login is deleted)
++    new.released_at := old.released_at;
++    if new.released_by is not null then
++      new.released_by := old.released_by;
++    end if;
++  end if;
++  return new;
++end;
++$$;
++
++drop trigger if exists inspections_check_release on public.inspections;
++create trigger inspections_check_release
++  before insert or update on public.inspections
++  for each row execute function public.check_release();
++
++-- Tidy up anything that was marked as released without going through the status
++update public.inspections set released_at = null, released_by = null
++where status <> 'released' and (released_at is not null or released_by is not null);
++
++-- The dashboard view lost security_invoker when it was replaced, which let it read every workspace
++alter view public.inspection_overview set (security_invoker = on);
++
++-- Save a checklist in one go, so a failed save can't leave the list empty
++create or replace function public.save_checklist(p_inspection_id uuid, p_items jsonb)
++returns void
++language plpgsql
++set search_path = public
++as $$
++declare
++  v_items jsonb := coalesce(p_items, '[]'::jsonb);
++begin
++  if auth.uid() is null or not public.can_edit_inspection(p_inspection_id) then
++    raise exception 'This checklist can''t be changed. A manager may have released the inspection.';
++  end if;
++
++  if jsonb_typeof(v_items) <> 'array' then
++    raise exception 'The checklist could not be read';
++  end if;
++
++  if exists (select 1 from jsonb_array_elements(v_items) item where char_length(trim(item ->> 'label')) > 300) then
++    raise exception 'Keep each line under 300 characters';
++  end if;
++
++  -- one save at a time per inspection
++  perform pg_advisory_xact_lock(hashtext(p_inspection_id::text));
++
++  delete from public.inspection_items where inspection_id = p_inspection_id;
++
++  insert into public.inspection_items (inspection_id, position, label, result, note)
++  select
++    p_inspection_id,
++    (row_number() over (order by ord) - 1)::integer,
++    trim(item ->> 'label'),
++    item ->> 'result',
++    nullif(trim(item ->> 'note'), '')
++  from jsonb_array_elements(v_items) with ordinality as list (item, ord)
++  where trim(coalesce(item ->> 'label', '')) <> '';
++end;
++$$;
++
++------------------------------------------------------------------------------------------------------------
++-- Photos: clients can only open photos of released inspections on their sites
++------------------------------------------------------------------------------------------------------------
++
++create or replace function public.can_view_photo(p_path text)
++returns boolean
++language sql
++stable
++security definer
++set search_path = public
++as $$
++  select exists (
++    select 1 from public.inspections i
++    where i.workspace_id::text = split_part(p_path, '/', 1)
++      and i.id::text = split_part(p_path, '/', 2)
++      and public.can_view_inspection(i.id)
++  );
++$$;
++
++drop policy if exists "Members can view inspection photos" on storage.objects;
++create policy "People can view inspection photos" on storage.objects
++  for select to authenticated
++  using (bucket_id = 'inspection-photos' and public.can_view_photo(name));
++
++------------------------------------------------------------------------------------------------------------
++-- Site contacts had no row level security at all
++------------------------------------------------------------------------------------------------------------
++
++alter table public.site_contacts enable row level security;
++
++create policy "Staff can view site contacts" on public.site_contacts
++  for select to authenticated
++  using (exists (select 1 from public.sites s where s.id = site_id and public.is_staff(s.workspace_id)));
++create policy "Staff can add site contacts" on public.site_contacts
++  for insert to authenticated
++  with check (exists (select 1 from public.sites s where s.id = site_id and public.is_staff(s.workspace_id)));
++create policy "Managers can edit site contacts" on public.site_contacts
++  for update to authenticated
++  using (exists (
++    select 1 from public.sites s
++    where s.id = site_id and public.has_role(s.workspace_id, array['owner', 'manager'])
++  ))
++  with check (exists (
++    select 1 from public.sites s
++    where s.id = site_id and public.has_role(s.workspace_id, array['owner', 'manager'])
++  ));
++create policy "Managers can remove site contacts" on public.site_contacts
++  for delete to authenticated
++  using (exists (
++    select 1 from public.sites s
++    where s.id = site_id and public.has_role(s.workspace_id, array['owner', 'manager'])
++  ));
++
++revoke all on public.site_contacts from anon;
++
++------------------------------------------------------------------------------------------------------------
++-- Site documents: private bucket, opened through short-lived signed links
++------------------------------------------------------------------------------------------------------------
++
++update storage.buckets set public = false where id = 'site-documents';
++
++------------------------------------------------------------------------------------------------------------
++-- Share links: this policy let anyone list every link. The public page now only talks to the
++-- shared-inspection function, which checks the token itself.
++------------------------------------------------------------------------------------------------------------
++
++drop policy if exists "Anyone with a link can check it" on public.share_links;
++
++------------------------------------------------------------------------------------------------------------
++-- These are only for signed-in people
++------------------------------------------------------------------------------------------------------------
++
++revoke execute on function public.get_team(uuid) from public, anon;
++revoke execute on function public.transfer_ownership(uuid, uuid) from public, anon;
++revoke execute on function public.remove_member(uuid, uuid) from public, anon;
++revoke execute on function public.save_checklist(uuid, jsonb) from public, anon;
++revoke execute on function public.accept_invite(text) from public, anon;
++revoke execute on function public.cancel_invite(uuid) from public, anon;
++revoke execute on function public.create_workspace(text) from public, anon;
++grant execute on function public.get_team(uuid) to authenticated, service_role;
++grant execute on function public.transfer_ownership(uuid, uuid) to authenticated, service_role;
++grant execute on function public.remove_member(uuid, uuid) to authenticated, service_role;
++grant execute on function public.save_checklist(uuid, jsonb) to authenticated, service_role;
++grant execute on function public.accept_invite(text) to authenticated, service_role;
++grant execute on function public.cancel_invite(uuid) to authenticated, service_role;
++grant execute on function public.create_workspace(text) to authenticated, service_role;
+diff -ruN '--exclude=node_modules' '--exclude=dist' '--exclude=.env' a/vite.config.ts b/vite.config.ts
+--- a/vite.config.ts
++++ b/vite.config.ts
+@@ -1,14 +1,23 @@
+ import path from "node:path";
+ import tailwindcss from "@tailwindcss/vite";
+ import react from "@vitejs/plugin-react";
+-import { defineConfig } from "vite";
++import { defineConfig, loadEnv } from "vite";
+ 
+-export default defineConfig({
+-  plugins: [react(), tailwindcss()],
+-  // Share one .env with the edge functions
+-  envPrefix: ["VITE_", "SUPABASE_"],
+-  resolve: {
+-    alias: { "@": path.resolve(import.meta.dirname, "./src") },
+-  },
+-  server: { port: 5173 },
++export default defineConfig(({ mode }) => {
++  // One .env is shared with the edge functions, and it also holds secrets (service role key, Stripe,
++  // email, AI). Only the two values below are public, so they are the only ones handed to the web app.
++  // Don't add "SUPABASE_" to envPrefix: that puts SUPABASE_SERVICE_ROLE_KEY in the JavaScript everyone downloads.
++  const env = loadEnv(mode, import.meta.dirname, "SUPABASE_");
++
++  return {
++    plugins: [react(), tailwindcss()],
++    define: {
++      __SUPABASE_URL__: JSON.stringify(env.SUPABASE_URL ?? ""),
++      __SUPABASE_ANON_KEY__: JSON.stringify(env.SUPABASE_ANON_KEY ?? ""),
++    },
++    resolve: {
++      alias: { "@": path.resolve(import.meta.dirname, "./src") },
++    },
++    server: { port: 5173 },
++  };
+ });

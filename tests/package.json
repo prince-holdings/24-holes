@@ -1,0 +1,34 @@
+{
+  "name": "24-holes-tests",
+  "private": true,
+  "type": "module",
+  "description": "Checks which of the 24 holes are open in a copy of the app, and whether the app's everyday uses still work",
+  "dependencies": {
+    "@supabase/supabase-js": "2.119.1",
+    "@tailwindcss/vite": "4.3.5",
+    "@tanstack/react-query": "5.108.0",
+    "@types/node": "24.19.2",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7",
+    "@vitejs/plugin-react": "5.2.0",
+    "clsx": "2.1.1",
+    "csv-parse": "7.0.3",
+    "embedded-postgres": "18.7.0-beta.19",
+    "lucide-react": "1.75.0",
+    "pg": "8.23.1",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "react-router-dom": "7.18.5",
+    "sonner": "2.0.8",
+    "stripe": "23.1.0",
+    "tailwindcss": "4.3.5",
+    "typescript": "5.9.3",
+    "vite": "7.3.8"
+  },
+  "scripts": {
+    "test": "node run.mjs"
+  },
+  "engines": {
+    "node": ">=22.18"
+  }
+}

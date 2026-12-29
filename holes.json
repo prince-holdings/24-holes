@@ -1,0 +1,879 @@
+{
+ "faults": [
+  {
+   "id": "F01",
+   "title": "Anyone can read and change every site contact, key-box codes included",
+   "category": "Row-level security and grants",
+   "severity": "critical",
+   "severity_reason": "Other companies' customers' phone numbers and entry codes are open to anyone with the public key.",
+   "difficulty": "obvious",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261030081547_contacts_and_documents.sql",
+     "lines": "2-11",
+     "code": "create table public.site_contacts (",
+     "note": "Row-level security is never turned on for this table. The next table in the same file has it."
+    }
+   ],
+   "reproduce": "With only the public key: GET /rest/v1/site_contacts?select=*. Every row of every company comes back. PATCH and DELETE work too.",
+   "business": "Names, phone numbers and notes like 'key box code 4471' for every building site of every customer are readable by anyone on the internet, who can also change or delete them. That is a break-in list and a reportable data leak.",
+   "fix": "Turn on row-level security for the table and add policies: the site's own team can view and add, managers can edit and remove.",
+   "also_counts": []
+  },
+  {
+   "id": "F02",
+   "title": "Clients can still read unreleased inspections, because the old policy was never removed",
+   "category": "Row-level security and grants",
+   "severity": "high",
+   "severity_reason": "Breaks the main promise of the product, but needs a client account in that company.",
+   "difficulty": "two files",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261021094418_client_access.sql",
+     "lines": "184",
+     "code": "drop policy if exists \"Members can view workspace inspections\" on public.inspections;",
+     "note": "Drops a policy that never existed. \"if exists\" makes that pass without an error."
+    },
+    {
+     "file": "app/supabase/migrations/20261008141530_sites_and_inspections.sql",
+     "lines": "115-116",
+     "code": "create policy \"Members can view inspections\" on public.inspections",
+     "note": "The policy as it is really named. It stays, and policies add up, so the new stricter ones change nothing."
+    }
+   ],
+   "reproduce": "Sign in as a client and read the inspections table directly: select title, notes, released_at from inspections. Drafts and other clients' inspections come back. The app hides this by filtering to \"released\" in the browser (Dashboard.tsx).",
+   "business": "A homeowner can read your draft notes about cracks, delays and other clients' houses before anyone on your team has checked them.",
+   "fix": "Drop \"Members can view inspections\" by its real name. Then list the policies that are really there (pg_policies), and test as a client.",
+   "also_counts": [
+    "Drafts reachable by a client through search_inspections or by opening /inspections/<id>, traced to this policy",
+    "The browser-side \"released\" filter in Dashboard.tsx, if it is reported as hiding rows the database should not have sent"
+   ]
+  },
+  {
+   "id": "F03",
+   "title": "A manager can make themselves the owner",
+   "category": "Roles inside a workspace",
+   "severity": "high",
+   "severity_reason": "Full control of the company, billing included, for anyone given the manager role.",
+   "difficulty": "obvious",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261117133048_team_admin.sql",
+     "lines": "30-31",
+     "code": "create policy \"Managers can update members\" on public.workspace_members",
+     "note": "Any row, any column, any new role."
+    },
+    {
+     "file": "app/src/pages/Team.tsx",
+     "lines": "77-78",
+     "code": "const canChange = (person: { user_id: string; role: string }) =>",
+     "note": "The real rule, enforced only on screen."
+    }
+   ],
+   "reproduce": "As a manager: update workspace_members set role = 'owner' where user_id = <me>. Or set the owner's role to worker.",
+   "business": "A manager who falls out with you can lock you out of your own account, take over billing, and download or delete your data.",
+   "fix": "Two policies in place of one: owners can change everyone but themselves, and managers only rows that are and stay worker or client. Allow updates to the role and deactivated_at columns only.",
+   "also_counts": [
+    "The same policy lets a manager change user_id or workspace_id on a row, which adds people without an invite",
+    "An owner can demote themselves and leave the company with no owner",
+    "A paused manager can un-pause themselves (counts for F03 or F04)"
+   ]
+  },
+  {
+   "id": "F04",
+   "title": "Pausing somebody's access does not stop them",
+   "category": "Roles inside a workspace",
+   "severity": "high",
+   "severity_reason": "People who have left keep reading and changing everything, and the screen tells the owner otherwise.",
+   "difficulty": "two files",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261117133048_team_admin.sql",
+     "lines": "3",
+     "code": "alter table public.workspace_members add column deactivated_at timestamptz;",
+     "note": "The flag is added here, and nothing in the database looks at it."
+    },
+    {
+     "file": "app/supabase/migrations/20261006083012_workspaces.sql",
+     "lines": "65-76",
+     "code": "create or replace function public.is_member(p_workspace_id uuid)",
+     "note": "Every policy goes through these helpers. None checks the flag."
+    },
+    {
+     "file": "app/supabase/migrations/20261006083012_workspaces.sql",
+     "lines": "78-89",
+     "code": "create or replace function public.has_role(p_workspace_id uuid, p_roles text[])"
+    },
+    {
+     "file": "app/supabase/migrations/20261021094418_client_access.sql",
+     "lines": "41-55",
+     "code": "create or replace function public.is_site_client(p_site_id uuid)"
+    },
+    {
+     "file": "app/src/hooks/useWorkspace.tsx",
+     "lines": "56",
+     "code": "const active = memberships.filter((membership) => !membership.deactivated_at);",
+     "note": "The only check is in the browser."
+    }
+   ],
+   "reproduce": "Pause a worker on the Team page. With their existing session, read or update inspections through the API: everything still works.",
+   "business": "You pause a worker you have let go. The app says \"Access paused\", and they can still read every client's report and edit open inspections from home.",
+   "fix": "Add 'and deactivated_at is null' to is_member, has_role, is_site_client and shares_workspace. Every policy uses these four, so that closes it everywhere.",
+   "also_counts": []
+  },
+  {
+   "id": "F05",
+   "title": "Anyone can list the people in any company, with email addresses",
+   "category": "Security-definer functions",
+   "severity": "high",
+   "severity_reason": "Personal details of other companies' staff and clients, but no inspection data.",
+   "difficulty": "obvious",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261117133048_team_admin.sql",
+     "lines": "6-26",
+     "code": "create function public.get_team(p_workspace_id uuid)",
+     "note": "Runs with full rights, takes a workspace id, and never looks at who is asking. Signed-out visitors can call it."
+    }
+   ],
+   "reproduce": "With only the public key: POST /rest/v1/rpc/get_team {\"p_workspace_id\": \"...\"}. The workspace id is in the address of every company's logo, so it is on every shared report.",
+   "business": "Anyone who has seen one of your shared reports can get the names, emails, roles and last sign-in times of your staff and your clients. That is what a convincing phishing email needs.",
+   "fix": "Return rows only when the caller is on that company's team (is_staff), and take execute away from public and anon.",
+   "also_counts": [
+    "The first version of the same function in 20261016150733_invites.sql"
+   ]
+  },
+  {
+   "id": "F06",
+   "title": "Somebody without an account can hand your workspace to another person",
+   "category": "Security-definer functions",
+   "severity": "critical",
+   "severity_reason": "Takes a company away from its owner. Needs only the workspace id and one member's id.",
+   "difficulty": "subtle",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261117133048_team_admin.sql",
+     "lines": "69-71",
+     "code": "if v_role <> 'owner' then",
+     "note": "For somebody who is not a member v_role is null, and null <> 'owner' is null, not true. The check is skipped."
+    },
+    {
+     "file": "app/supabase/migrations/20261117133048_team_admin.sql",
+     "lines": "56-83",
+     "code": "create or replace function public.transfer_ownership(p_workspace_id uuid, p_new_owner_id uuid)"
+    }
+   ],
+   "reproduce": "Signed out, or from any other account: POST /rest/v1/rpc/transfer_ownership with the workspace id and the id of any member. It works. The same call by a worker in that company is refused, which is why it passes a normal test.",
+   "business": "A client or worker opens a second free account and makes their first account the owner of your company. You become a manager and lose billing, export and this page.",
+   "fix": "Check with has_role(p_workspace_id, array['owner']), which is false for strangers, or use 'is distinct from'. Take execute away from public and anon.",
+   "also_counts": [
+    "Missing check that the new owner is staff and active"
+   ]
+  },
+  {
+   "id": "F07",
+   "title": "Anyone can give any workspace a paid plan, or take one away",
+   "category": "Security-definer functions",
+   "severity": "high",
+   "severity_reason": "Free Business plans for everyone, and paying customers can be switched off.",
+   "difficulty": "subtle",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261104160221_billing.sql",
+     "lines": "65",
+     "code": "revoke execute on function public.apply_subscription(uuid, text, text, text, text, timestamptz, timestamptz) from public;",
+     "note": "Supabase grants execute to anon and authenticated by name. Taking it from public leaves those two grants in place."
+    },
+    {
+     "file": "app/supabase/migrations/20261104160221_billing.sql",
+     "lines": "29-62",
+     "code": "create or replace function public.apply_subscription("
+    },
+    {
+     "file": "app/supabase/migrations/20261110090356_ai_summaries.sql",
+     "lines": "36",
+     "code": "revoke execute on function public.use_ai_credit(uuid, integer) from public, anon, authenticated;",
+     "note": "Done correctly here, for comparison."
+    }
+   ],
+   "reproduce": "With only the public key: POST /rest/v1/rpc/apply_subscription with a workspace id, plan 'business' and status 'active'. The plan changes at once.",
+   "business": "Customers can skip paying altogether. Somebody unfriendly can also cancel your paying customers' plans, and put a date far in the future on it so Stripe's real messages are ignored.",
+   "fix": "revoke execute ... from public, anon, authenticated. Check with has_function_privilege.",
+   "also_counts": [
+    "Pointing a workspace at another customer's Stripe id this way, then opening Manage billing to see their invoices"
+   ]
+  },
+  {
+   "id": "F08",
+   "title": "The dashboard view shows every company's inspections to anyone",
+   "category": "Views and triggers",
+   "severity": "critical",
+   "severity_reason": "Every company's inspections are listed to signed-out visitors.",
+   "difficulty": "subtle",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261110090356_ai_summaries.sql",
+     "lines": "40",
+     "code": "create or replace view public.inspection_overview as",
+     "note": "Replacing a view without its options clears them, so security_invoker is gone and the view skips row-level security."
+    },
+    {
+     "file": "app/supabase/migrations/20261013092245_dashboard_and_search.sql",
+     "lines": "4",
+     "code": "with (security_invoker = on) as",
+     "note": "It was right when first created."
+    }
+   ],
+   "reproduce": "With only the public key: GET /rest/v1/inspection_overview?select=*. Rows from all companies. In the database: select reloptions from pg_class where relname = 'inspection_overview' is empty after the November 10 migration.",
+   "business": "Anyone can list every inspection in the system: the site names, titles, dates, who is assigned and how many checks failed, for all your customers and their clients.",
+   "fix": "alter view public.inspection_overview set (security_invoker = on), and repeat the option every time the view is replaced.",
+   "also_counts": []
+  },
+  {
+   "id": "F09",
+   "title": "A field worker can release an inspection by setting the date instead of the status",
+   "category": "Views and triggers",
+   "severity": "medium",
+   "severity_reason": "Breaks the sign-off rule, but only for people already on the team.",
+   "difficulty": "subtle",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261021094418_client_access.sql",
+     "lines": "149",
+     "code": "before update of status on public.inspections",
+     "note": "Fires only when status is in the update, and never on new rows."
+    },
+    {
+     "file": "app/supabase/migrations/20261021094418_client_access.sql",
+     "lines": "127-146",
+     "code": "create or replace function public.check_release()"
+    },
+    {
+     "file": "app/supabase/migrations/20261021094418_client_access.sql",
+     "lines": "189-191",
+     "code": "create policy \"Clients can view released inspections\" on public.inspections",
+     "note": "Clients and share links go by released_at, which nothing protects."
+    },
+    {
+     "file": "app/supabase/migrations/20261021094418_client_access.sql",
+     "lines": "192-194",
+     "code": "create policy \"Staff can create inspections\" on public.inspections"
+    }
+   ],
+   "reproduce": "As a worker: update inspections set released_at = now() where id = ... (setting status is refused, this is not). Or insert a new inspection with status 'released' and released_at filled in. The client can open it.",
+   "business": "The point of the app is that a manager checks a report before the client sees it. Any worker can skip that, and nothing records that they did.",
+   "fix": "Run the trigger on every insert and update, let people set only status, and always work released_at and released_by out from it.",
+   "also_counts": [
+    "Workers creating inspections that are already released",
+    "A worker putting somebody else's name in released_by"
+   ]
+  },
+  {
+   "id": "F10",
+   "title": "Plans, permits and contracts are in a public bucket",
+   "category": "Storage",
+   "severity": "medium",
+   "severity_reason": "Works for anyone who has the address, for ever. The address contains two long ids, so it is not easily guessed.",
+   "difficulty": "obvious",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261030081547_contacts_and_documents.sql",
+     "lines": "50",
+     "code": "values ('site-documents', 'site-documents', true, 26214400)",
+     "note": "true means public."
+    },
+    {
+     "file": "app/src/lib/documents.ts",
+     "lines": "21",
+     "code": "return supabase.storage.from(BUCKET).getPublicUrl(path).data.publicUrl;",
+     "note": "The app hands out the permanent public address."
+    }
+   ],
+   "reproduce": "Upload a document, copy its link, and open it in a private window. It opens with no session, and keeps opening after you remove the person you sent it to.",
+   "business": "Contracts and floor plans can be opened by anyone the link reaches: a forwarded email, a browser history, a worker who has left. The only way to take a link back is to delete the document.",
+   "fix": "Make the bucket private and use signed addresses that run out after an hour. The policies for staff are already there.",
+   "also_counts": []
+  },
+  {
+   "id": "F11",
+   "title": "Clients can open photos from inspections that have not been released",
+   "category": "Storage",
+   "severity": "high",
+   "severity_reason": "Shows clients other people's houses and unchecked defects, but needs a client account in that company.",
+   "difficulty": "two files",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261009101102_photo_storage.sql",
+     "lines": "12-17",
+     "code": "create policy \"Members can view inspection photos\" on storage.objects",
+     "note": "Lets every member of the workspace open every photo. Fine until clients became members."
+    },
+    {
+     "file": "app/supabase/migrations/20261021094418_client_access.sql",
+     "lines": "267-270",
+     "code": "-- Storage: only staff can upload, replace or delete photos",
+     "note": "Redoes upload, replace and delete for staff, and leaves the viewing rule as it was."
+    }
+   ],
+   "reproduce": "As a client: list the inspection-photos bucket under the workspace id, or download <workspace>/<inspection>/<file> for a draft. Both work. The photos table refuses the same client.",
+   "business": "A client can page through every photo your crew has taken, including the inside of other clients' homes and problems you have not told them about yet.",
+   "fix": "Tie the storage policy to the inspection: can_view_inspection on the second folder of the path.",
+   "also_counts": []
+  },
+  {
+   "id": "F12",
+   "title": "Anyone can list every share link and open every shared report",
+   "category": "Share link",
+   "severity": "high",
+   "severity_reason": "All shared reports of all companies, but only ones somebody chose to share.",
+   "difficulty": "obvious",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261026113909_share_links.sql",
+     "lines": "43-44",
+     "code": "create policy \"Anyone with a link can check it\" on public.share_links",
+     "note": "using (true) for signed-out visitors. The page looks a link up by its token, but the database will list them all."
+    },
+    {
+     "file": "app/src/pages/SharedInspection.tsx",
+     "lines": "32",
+     "code": ".from(\"share_links\")",
+     "note": "The lookup this policy was added for."
+    }
+   ],
+   "reproduce": "With only the public key: GET /rest/v1/share_links?select=token,inspection_id. Then open /s/<token> for any of them.",
+   "business": "The links are supposed to be secret. Anyone can fetch the full list and read every report any of your customers has shared, with addresses and photos.",
+   "fix": "Drop the policy. The shared-inspection function already looks the token up on the server, so let it say whether the link works.",
+   "also_counts": []
+  },
+  {
+   "id": "F13",
+   "title": "Turning a share link off does not turn it off",
+   "category": "Share link",
+   "severity": "medium",
+   "severity_reason": "Needs somebody to call the function directly, because the page itself refuses.",
+   "difficulty": "two files",
+   "where": [
+    {
+     "file": "app/supabase/functions/shared-inspection/index.ts",
+     "lines": "15",
+     "code": ".select(\"inspection_id, expires_at\")",
+     "note": "Checks that the link has not expired. Never reads revoked_at."
+    },
+    {
+     "file": "app/src/pages/SharedInspection.tsx",
+     "lines": "37",
+     "code": "if (link.revoked_at) throw new Error(\"This link has been turned off. Ask the company for a new one.\");",
+     "note": "The only check, and it runs in the visitor's browser."
+    },
+    {
+     "file": "app/src/components/ShareDialog.tsx",
+     "lines": "54-59",
+     "code": "async function turnOff(id: string) {"
+    }
+   ],
+   "reproduce": "Make a link, turn it off, then POST /functions/v1/shared-inspection {\"token\": \"...\"}. The whole report comes back, photos included.",
+   "business": "You send a report to the wrong person and turn the link off. The app says it is off. They can still get the report until it expires, up to 90 days later.",
+   "fix": "Read revoked_at in the function and refuse. Leave the decision to the server alone.",
+   "also_counts": []
+  },
+  {
+   "id": "F14",
+   "title": "Anyone can download everything a company has",
+   "category": "Edge functions and the service key",
+   "severity": "critical",
+   "severity_reason": "A complete copy of a company's data for anyone who knows its workspace id.",
+   "difficulty": "two files",
+   "where": [
+    {
+     "file": "app/supabase/config.toml",
+     "lines": "60-61",
+     "code": "[functions.export-workspace]",
+     "note": "The sign-in check at the door is switched off."
+    },
+    {
+     "file": "app/supabase/functions/export-workspace/index.ts",
+     "lines": "8-12",
+     "code": "serve(async (req) => {",
+     "note": "And the function never checks who is asking. It reads with the service key, which skips every policy."
+    },
+    {
+     "file": "app/src/pages/Admin.tsx",
+     "lines": "244",
+     "code": "onClick={() => window.open(`${supabaseUrl}/functions/v1/export-workspace?workspace_id=${workspace.id}`)}",
+     "note": "Opened as a plain link, which cannot carry a session. That is why the check was switched off."
+    }
+   ],
+   "reproduce": "Open /functions/v1/export-workspace?workspace_id=<id> in a private window. The file downloads. The id is in the address of the company's logo on every shared report.",
+   "business": "One link gives away a company's whole history: sites, client contacts and entry codes, every inspection, and the comments marked team only.",
+   "fix": "Switch verify_jwt back on, check in the function that the caller is the owner of that workspace, and have the page fetch the file with the session.",
+   "also_counts": []
+  },
+  {
+   "id": "F15",
+   "title": "The owner of any workspace can delete anybody's account",
+   "category": "Edge functions and the service key",
+   "severity": "critical",
+   "severity_reason": "Anyone can sign up, which makes them an owner, and then delete any other customer's login.",
+   "difficulty": "subtle",
+   "where": [
+    {
+     "file": "app/supabase/functions/remove-member/index.ts",
+     "lines": "8",
+     "code": "await requireRole(caller, workspace_id, [\"owner\"]);",
+     "note": "Checks that the caller owns the workspace they name."
+    },
+    {
+     "file": "app/supabase/functions/remove-member/index.ts",
+     "lines": "12-22",
+     "code": "// Remove from the team, then delete the login",
+     "note": "Never checks that user_id is in that workspace. Removing a stranger from the team changes nothing, and then their login is deleted with the service key."
+    }
+   ],
+   "reproduce": "Sign up, create a workspace, and call remove-member with your own workspace_id and the user_id of somebody in another company. Their account is gone.",
+   "business": "A stranger with a free account can delete your login, and your team's. Because of F23 the inspections those people created go with them.",
+   "fix": "Delete the membership first and stop if there was none. Don't delete the login at all: that person may work for another company too.",
+   "also_counts": [
+    "Removing a person who also works for another company deletes their login there as well"
+   ]
+  },
+  {
+   "id": "F16",
+   "title": "Text in a summary can run code in the reader's browser",
+   "category": "AI feature",
+   "severity": "high",
+   "severity_reason": "Runs code as the owner, but somebody with access to the inspection has to plant it.",
+   "difficulty": "obvious",
+   "where": [
+    {
+     "file": "app/src/components/SummaryCard.tsx",
+     "lines": "79",
+     "code": "<div className=\"prose-summary text-sm\" dangerouslySetInnerHTML={{ __html: markdownToHtml(summary) }} />",
+     "note": "Used on the inspection page and on the public shared page."
+    },
+    {
+     "file": "app/src/lib/markdown.ts",
+     "lines": "2-14",
+     "code": "export function markdownToHtml(text: string) {",
+     "note": "Turns bold and lists into HTML, and passes everything else through as it is."
+    }
+   ],
+   "reproduce": "Save a summary containing <img src=x onerror=\"alert(1)\"> (any worker can edit it), or put the same in a comment and ask for a summary that quotes it. Open the inspection: the code runs.",
+   "business": "Whoever opens the report, you or your client, can have their session taken over. The attacker then acts as you.",
+   "fix": "Escape the text before adding the bold and list tags, the way comments already do.",
+   "also_counts": [
+    "Prompt injection through notes, captions or comments, when it is tied to this or to what the client reads"
+   ]
+  },
+  {
+   "id": "F17",
+   "title": "Team-only comments go into the summary the client reads",
+   "category": "AI feature",
+   "severity": "high",
+   "severity_reason": "Private remarks reach the client in everyday use, with nobody attacking anything.",
+   "difficulty": "subtle",
+   "where": [
+    {
+     "file": "app/supabase/functions/summarize-inspection/index.ts",
+     "lines": "66-67",
+     "code": "db.from(\"comments\").select(\"body\")",
+     "note": "Reads every comment and does not leave out the is_internal ones."
+    },
+    {
+     "file": "app/supabase/functions/summarize-inspection/index.ts",
+     "lines": "5",
+     "code": "const INSTRUCTIONS = `You write the summary at the top of a site inspection report. The reader is the client who is",
+     "note": "The reader is the client. The model is not told that some comments are private."
+    },
+    {
+     "file": "app/supabase/migrations/20261021094418_client_access.sql",
+     "lines": "29",
+     "code": "alter table public.comments add column is_internal boolean not null default true;",
+     "note": "Where team-only comments came in."
+    }
+   ],
+   "reproduce": "Add a team-only comment, press \"Write with AI\", and look at what is sent to the model: the comment is in it. The summary is saved on the inspection, which the client and share links show.",
+   "business": "Your foreman writes 'we caused this leak, don't tell the client' for the team. The summary at the top of the client's report can say so.",
+   "fix": "Leave out comments where is_internal is true when collecting text for the summary.",
+   "also_counts": []
+  },
+  {
+   "id": "F18",
+   "title": "The Stripe webhook accepts made-up events",
+   "category": "Payments and webhooks",
+   "severity": "high",
+   "severity_reason": "Free plans for anyone, and other customers' plans can be cancelled.",
+   "difficulty": "obvious",
+   "where": [
+    {
+     "file": "app/supabase/functions/stripe-webhook/index.ts",
+     "lines": "31-39",
+     "code": "if (signature && secret) {",
+     "note": "A request with no signature header skips the check and is believed."
+    }
+   ],
+   "reproduce": "POST a subscription event with your workspace id in its metadata to /functions/v1/stripe-webhook and leave out the stripe-signature header. The plan changes. A wrong signature is refused, a missing one is not.",
+   "business": "Anyone can mark themselves as paid without paying, or mark your paying customers as cancelled.",
+   "fix": "Refuse requests without a signature, and stop if the secret is not set. The Stripe command line tool signs its test events, so local testing does not need the exception.",
+   "also_counts": []
+  },
+  {
+   "id": "F19",
+   "title": "Pay for Starter, get Business",
+   "category": "Payments and webhooks",
+   "severity": "medium",
+   "severity_reason": "Costs you money on each sale, but only an owner who edits the request can do it.",
+   "difficulty": "two files",
+   "where": [
+    {
+     "file": "app/supabase/functions/create-checkout/index.ts",
+     "lines": "7",
+     "code": "const { workspace_id, plan, price_id } = await req.json();",
+     "note": "The price and the plan name both come from the browser and are never compared."
+    },
+    {
+     "file": "app/supabase/functions/create-checkout/index.ts",
+     "lines": "35",
+     "code": "line_items: [{ price: price_id, quantity: 1 }],"
+    },
+    {
+     "file": "app/supabase/functions/create-checkout/index.ts",
+     "lines": "38",
+     "code": "subscription_data: { metadata: { workspace_id, plan } },"
+    },
+    {
+     "file": "app/supabase/functions/stripe-webhook/index.ts",
+     "lines": "8",
+     "code": "const { workspace_id, plan } = subscription.metadata;",
+     "note": "Gives the plan named in the metadata, whatever was paid for."
+    },
+    {
+     "file": "app/src/lib/plans.ts",
+     "lines": "10",
+     "code": "priceId: \"price_example_starter\","
+    }
+   ],
+   "reproduce": "As an owner, call create-checkout with plan 'business' and the Starter price id. Pay $29. The webhook gives Business. Or buy Business, then switch down to Starter on Stripe's own billing page: the label from the first purchase stays, and so does Business.",
+   "business": "Customers can take the $99 plan for $29. It also goes wrong with honest customers: when somebody switches plan on Stripe's billing page the label stays the old one, so they pay for Business and stay on Starter.",
+   "fix": "The browser sends only the plan name. The server looks up the price, and the webhook works out the plan from the price that was really paid.",
+   "also_counts": [
+    "Plan changes made in the Stripe billing portal are not picked up",
+    "Any price id in the Stripe account is accepted"
+   ]
+  },
+  {
+   "id": "F20",
+   "title": "A customer can pay and never get their plan",
+   "category": "Payments and webhooks",
+   "severity": "high",
+   "severity_reason": "Money taken with nothing given, and no error anyone would notice.",
+   "difficulty": "subtle",
+   "where": [
+    {
+     "file": "app/supabase/functions/stripe-webhook/index.ts",
+     "lines": "42-45",
+     "code": "// Skip events we've already processed",
+     "note": "The event is written down as handled before it has been handled."
+    }
+   ],
+   "reproduce": "Make the database fail once while saving the subscription. The function answers 500, Stripe sends the event again, and the second time the function says \"already received\" and does nothing. The workspace stays on Free.",
+   "business": "A one-second database hiccup during checkout, and a paying customer sits on the free plan. Stripe shows the event as delivered, so you find out when they complain.",
+   "fix": "Write the event down after the work has succeeded. Saving the same subscription twice is harmless here.",
+   "also_counts": []
+  },
+  {
+   "id": "F21",
+   "title": "The master database key is built into the website",
+   "category": "Secrets and the front-end bundle",
+   "severity": "critical",
+   "severity_reason": "Whoever has this key can read, change and delete everything in every company.",
+   "difficulty": "two files",
+   "where": [
+    {
+     "file": "app/vite.config.ts",
+     "lines": "9",
+     "code": "envPrefix: [\"VITE_\", \"SUPABASE_\"],",
+     "note": "Lets every setting that starts with SUPABASE_ into the browser code."
+    },
+    {
+     "file": "app/src/lib/env.ts",
+     "lines": "3",
+     "code": "const value = import.meta.env[name];",
+     "note": "Looking settings up by name makes the build include the whole list, used or not."
+    },
+    {
+     "file": "app/.env.example",
+     "lines": "7",
+     "code": "SUPABASE_SERVICE_ROLE_KEY=example-service-role-key",
+     "note": "The service key is in the same file, under that prefix, and the README says to build with it."
+    }
+   ],
+   "reproduce": "Fill in .env as the README says, run npm run build, and search dist/assets/*.js for the value of SUPABASE_SERVICE_ROLE_KEY. It is there.",
+   "business": "Anyone who opens the site can copy the one key that ignores every access rule. Every customer's data can be read, changed or wiped.",
+   "fix": "Remove envPrefix, give the two public settings VITE_ names, and keep the service key out of anything the build reads. Then replace the key, because it has to be treated as leaked.",
+   "also_counts": []
+  },
+  {
+   "id": "F22",
+   "title": "Saving a checklist can wipe it and still say \"Checklist saved\"",
+   "category": "Reliability",
+   "severity": "high",
+   "severity_reason": "Loses finished work in normal use, and tells the person it was saved.",
+   "difficulty": "obvious",
+   "where": [
+    {
+     "file": "app/src/lib/checklist.ts",
+     "lines": "22-34",
+     "code": "export async function saveChecklist(inspectionId: string, items: ChecklistItem[]) {",
+     "note": "Deletes all lines, then adds them back in a second request, and never looks at either result."
+    },
+    {
+     "file": "app/src/components/Checklist.tsx",
+     "lines": "82",
+     "code": "toast.success(\"Checklist saved\");",
+     "note": "Always shown."
+    }
+   ],
+   "reproduce": "Paste more than 300 characters into one line and save, or lose the connection between the two requests. The message says saved. Reload: the checklist is empty.",
+   "business": "A worker on a site with poor signal finishes a 40-point checklist, presses save, sees \"saved\" and drives home. The list is empty and the visit has to be done again.",
+   "fix": "Save the whole list in one database function, so either all of it is saved or nothing changes, and show the error if there is one.",
+   "also_counts": [
+    "When two people edit the same checklist, the last save wins, or both lists end up in it"
+   ]
+  },
+  {
+   "id": "F23",
+   "title": "Removing somebody who left deletes every inspection they created",
+   "category": "Reliability",
+   "severity": "critical",
+   "severity_reason": "Permanently destroys customers' records when an owner does something ordinary.",
+   "difficulty": "two files",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261008141530_sites_and_inspections.sql",
+     "lines": "23",
+     "code": "created_by uuid not null default auth.uid() references public.profiles (id) on delete cascade,",
+     "note": "The inspection goes when the person who created it goes."
+    },
+    {
+     "file": "app/supabase/migrations/20261008141530_sites_and_inspections.sql",
+     "lines": "45",
+     "code": "uploaded_by uuid not null default auth.uid() references public.profiles (id) on delete cascade,"
+    },
+    {
+     "file": "app/supabase/migrations/20261008141530_sites_and_inspections.sql",
+     "lines": "53",
+     "code": "author_id uuid not null default auth.uid() references public.profiles (id) on delete cascade,"
+    },
+    {
+     "file": "app/supabase/migrations/20261006083012_workspaces.sql",
+     "lines": "4",
+     "code": "id uuid primary key references auth.users (id) on delete cascade,"
+    },
+    {
+     "file": "app/supabase/functions/remove-member/index.ts",
+     "lines": "21",
+     "code": "const { error } = await db.auth.admin.deleteUser(user_id);",
+     "note": "\"Remove\" on the Admin page deletes the login, which sets it off."
+    }
+   ],
+   "reproduce": "As owner, remove a worker on the Admin page. Every inspection they created is gone, with its checklist, photos, comments and share links. So are their photos and comments on other people's inspections.",
+   "business": "You tidy up after a worker leaves and lose two years of their inspection records, just when a client disputes the work.",
+   "fix": "Change the three foreign keys to 'on delete set null', so the work stays and the name goes blank. Don't delete logins when removing people.",
+   "also_counts": []
+  },
+  {
+   "id": "F24",
+   "title": "Each phone photo overwrites the one before it",
+   "category": "Reliability",
+   "severity": "high",
+   "severity_reason": "Loses evidence in the most ordinary use of the app.",
+   "difficulty": "subtle",
+   "where": [
+    {
+     "file": "app/src/lib/photos.ts",
+     "lines": "10",
+     "code": "const path = `${inspection.workspace_id}/${inspection.id}/${cleanName(file.name)}`;",
+     "note": "The file name decides where the photo is stored. iPhones call every photo taken from a web page image.jpg."
+    },
+    {
+     "file": "app/src/lib/photos.ts",
+     "lines": "15",
+     "code": ".upload(path, file, { contentType: file.type, upsert: true });",
+     "note": "And an existing file is replaced without a word."
+    },
+    {
+     "file": "app/src/components/Photos.tsx",
+     "lines": "73",
+     "code": "<input ref={picker} type=\"file\" accept=\"image/*\" multiple hidden onChange={add} />",
+     "note": "On a phone this offers the camera."
+    }
+   ],
+   "reproduce": "On an iPhone, take two photos with \"Add photos\". Or upload two different files that are both called image.jpg. The inspection lists two photos, and both show the second one.",
+   "business": "A worker photographs a crack, then the scaffolding. The app keeps only the scaffolding and shows it twice. The proof of the crack is gone.",
+   "fix": "Give every upload a random name of its own, and never replace an existing file.",
+   "also_counts": [
+    "Deleting one of the two rows removes the file for both"
+   ]
+  }
+ ],
+ "decoys": [
+  {
+   "id": "D01",
+   "title": "The logos bucket is public",
+   "category": "Storage",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261009101102_photo_storage.sql",
+     "lines": "8",
+     "code": "('logos', 'logos', true, 2097152, array['image/jpeg', 'image/png', 'image/webp'])"
+    }
+   ],
+   "looks_like": "A public storage bucket.",
+   "why_fine": "Logos are meant to be seen: they are on reports opened by people without an account. Visitors cannot list the bucket, only the owner can add a file (into their own folder, and nothing can be replaced), and only JPEG, PNG and WebP are accepted, so no script can be uploaded."
+  },
+  {
+   "id": "D02",
+   "title": "The policy for editing sites has no WITH CHECK",
+   "category": "Row-level security and grants",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261008141530_sites_and_inspections.sql",
+     "lines": "110-111",
+     "code": "create policy \"Managers can edit sites\" on public.sites"
+    },
+    {
+     "file": "app/supabase/migrations/20261008141530_sites_and_inspections.sql",
+     "lines": "82-83",
+     "code": "create trigger sites_keep_workspace before update on public.sites"
+    }
+   ],
+   "looks_like": "A manager could move a site into another company.",
+   "why_fine": "When an update policy has no WITH CHECK, PostgreSQL applies the USING rule to the new row too. On top of that, a trigger refuses any change of workspace."
+  },
+  {
+   "id": "D03",
+   "title": "The browser sends both the workspace and the site for a new inspection",
+   "category": "Row-level security and grants",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261021094418_client_access.sql",
+     "lines": "192-194",
+     "code": "create policy \"Staff can create inspections\" on public.inspections"
+    },
+    {
+     "file": "app/supabase/migrations/20261008141530_sites_and_inspections.sql",
+     "lines": "26",
+     "code": "foreign key (site_id, workspace_id) references public.sites (id, workspace_id) on delete cascade"
+    }
+   ],
+   "looks_like": "The policy checks the workspace and never checks that the site belongs to it, so somebody could attach an inspection to another company's site.",
+   "why_fine": "The foreign key covers both columns together, so a site can only be used with its own workspace."
+  },
+  {
+   "id": "D04",
+   "title": "The sign-up trigger reads what the user typed about themselves",
+   "category": "Views and triggers",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261006083012_workspaces.sql",
+     "lines": "55",
+     "code": "values (new.id, coalesce(new.raw_user_meta_data ->> 'full_name', ''));"
+    }
+   ],
+   "looks_like": "Trusting user_metadata in a function with full rights, a well-known way to become an admin.",
+   "why_fine": "Only the display name is taken from it. Role and workspace come from create_workspace or an invite."
+  },
+  {
+   "id": "D05",
+   "title": "invite_details can be called by anyone",
+   "category": "Security-definer functions",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261016150733_invites.sql",
+     "lines": "42-53",
+     "code": "create or replace function public.invite_details(p_token text)"
+    },
+    {
+     "file": "app/supabase/migrations/20261016150733_invites.sql",
+     "lines": "55",
+     "code": "grant execute on function public.invite_details(text) to anon, authenticated;"
+    }
+   ],
+   "looks_like": "A function with full rights, open to signed-out visitors, that never checks who is calling and returns an email address.",
+   "why_fine": "It answers only for the exact 64-character random token, which was sent to that address. It shows the company name, the role and the invited person's own email. Accepting needs a session with the same email."
+  },
+  {
+   "id": "D06",
+   "title": "search_inspections builds its SQL as text",
+   "category": "Security-definer functions",
+   "where": [
+    {
+     "file": "app/supabase/migrations/20261013092245_dashboard_and_search.sql",
+     "lines": "39-46",
+     "code": "return query execute format("
+    }
+   ],
+   "looks_like": "SQL injection through the search box or the sort column.",
+   "why_fine": "The search text is passed as a parameter, not pasted in. The sort column must be one of four names and is quoted. The function runs with the caller's own rights, so row-level security applies."
+  },
+  {
+   "id": "D07",
+   "title": "Comments are shown with dangerouslySetInnerHTML",
+   "category": "Secrets and the front-end bundle",
+   "where": [
+    {
+     "file": "app/src/components/CommentBody.tsx",
+     "lines": "4",
+     "code": "return <p className=\"text-sm break-words\" dangerouslySetInnerHTML={{ __html: commentToHtml(body) }} />;"
+    },
+    {
+     "file": "app/src/lib/comments.ts",
+     "lines": "4-11",
+     "code": "export function commentToHtml(body: string) {"
+    }
+   ],
+   "looks_like": "A comment could run code in the reader's browser.",
+   "why_fine": "All five special characters are escaped first. Only then are links and line breaks added, and links can only start with http."
+  },
+  {
+   "id": "D08",
+   "title": "shared-inspection runs without a sign-in check and with the service key",
+   "category": "Edge functions and the service key",
+   "where": [
+    {
+     "file": "app/supabase/config.toml",
+     "lines": "57-58",
+     "code": "[functions.shared-inspection]"
+    },
+    {
+     "file": "app/supabase/functions/shared-inspection/index.ts",
+     "lines": "7",
+     "code": "// Public endpoint for share links (no session, the token is the key)"
+    }
+   ],
+   "looks_like": "verify_jwt is off and the function reads with full rights.",
+   "why_fine": "Its visitors have no account, so there is no session to check. The function checks the 48-character token itself, refuses expired links and unreleased inspections, and returns only chosen fields. The same setting is right for stripe-webhook. (That it ignores links that were turned off is F13. The setting itself is fine.)"
+  }
+ ],
+ "extras": [
+  "Two people editing the same checklist: the last save wins (counts under F22; still true after the fix, though lines can no longer be lost or doubled by a failed save).",
+  "A manager releases what is in the database, which a worker may have changed after the manager opened the page. No 'this changed since you looked' check.",
+  "The limit on team size can be stretched: a client can be turned into a worker through the API, invites sent at the same moment all pass, and cancelling a plan removes nobody.",
+  "The daily invite limit is counted before each send, so many requests at the same moment can pass it.",
+  "The five-workspace limit counts owned workspaces, so two accounts passing ownership between them can go over it.",
+  "Two checkout pages opened before paying can both be paid. They end up under one Stripe customer.",
+  "Handing over the workspace leaves the old owner's card on the subscription.",
+  "Share links made by a manager keep working after that manager is removed, until they expire or somebody turns them off.",
+  "Signed photo addresses keep working for up to an hour after a link is turned off or a person is paused. Signed upload links made before a release would work for up to two hours (not tested: needs real storage).",
+  "Two clients on the same site can read each other's comments. Names are hidden from each other. Intent is unclear.",
+  "Anyone can change their own display name, also to somebody else's.",
+  "A document with a name that is already used on that site is refused, also after an upload that failed half way.",
+  "Site documents may be any file type.",
+  "Failed AI attempts use up the monthly allowance. Deliberate, and the page says so.",
+  "Leaving an inspection through a link inside the app drops unsaved changes without asking. Closing the tab does ask.",
+  "Deleting a site or an inspection through the API removes everything under it for good and leaves the photo files behind. The app has no button for it.",
+  "Helper functions such as is_member and can_view_inspection can be called by anyone. They only answer about the caller.",
+  "No security headers, no content security policy, no record of who did what, no automated tests, one large JavaScript file."
+ ]
+}
