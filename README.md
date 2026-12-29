@@ -91,7 +91,7 @@ To see one of the sessions: `node run.mjs ../results/fable-1/changes.patch`. Add
 
 - One app, one coding tool (Claude Code), models from one company, three to six sessions of each kind.
 - AI built the app, hid the holes and did most of the judging, so real apps may be harder. Every failure was checked against the code. Where a test was unfair to a repair that worked in another way, we changed the test and ran everything again. If one is still unfair, please open an issue.
-- The test database stands in for Supabase: real Postgres, real PostgREST, the app's real server functions and the real client library, but stand-ins for sign-in, file storage, email, Stripe and the AI service. It uses the access settings Supabase had before October 30, 2026. With the newer ones, new tables stay closed until you open them.
+- The test database stands in for Supabase: real Postgres, real PostgREST, the app's real server functions and the real client library, but stand-ins for sign-in, file storage, email, Stripe and the AI service. It uses the access settings Supabase had before October 30, 2026. With the newer ones, new tables stay closed until you open them, and `revoke ... from public` is enough to shut a new function. That matters for hole F07: with the newer settings it would be shut in all six plain Fable repairs, and five of those would have closed all 24 (17 of 24 plain repairs instead of 12).
 - "Closed" means the test couldn't get in any more. It doesn't mean nobody can.
 - We sell app reviews and repairs, so we have a stake in this. That's why everything is here.
 

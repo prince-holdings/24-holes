@@ -28,9 +28,9 @@ const noVector = (sql) =>
 const HOSTED_ONLY =
   /create\s+extension\s+(if\s+not\s+exists\s+)?"?(pg_cron|pg_net|supabase_vault|pg_graphql|pgsodium|pgjwt|pg_stat_statements|wrappers|http|postgis|pgmq|index_advisor|hypopg)"?[^;]*;/gi;
 // SUPABASE_DEFAULTS=new (or lab({ defaults: 'new' })) models the default Supabase announced for new projects from May 30, 2026 and for new tables everywhere from
-// October 30, 2026 (changelog 45329): new tables and sequences are closed to the API roles until a migration grants access. Functions stay open. Ask the client which one applies.
+// October 30, 2026 (changelog 45329): new tables and sequences are closed to the API roles until a migration grants access. New functions lose the rights given by name, but anyone can still call them through PUBLIC (Supabase's docs, November 4, 2026).
 const NEW_DEFAULTS =
-  'alter default privileges for role postgres in schema public revoke select, insert, update, delete on tables from anon, authenticated, service_role; alter default privileges for role postgres in schema public revoke usage, select on sequences from anon, authenticated, service_role;';
+  'alter default privileges for role postgres in schema public revoke select, insert, update, delete on tables from anon, authenticated, service_role; alter default privileges for role postgres in schema public revoke usage, select on sequences from anon, authenticated, service_role; alter default privileges for role postgres in schema public revoke execute on functions from anon, authenticated, service_role;';
 export async function lab({ defaults = process.env.SUPABASE_DEFAULTS ?? 'old' } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'applab-'));
   const port = await freePort();
